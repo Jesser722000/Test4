@@ -27,7 +27,11 @@ R = rot([1, 0, 0], -pitch) @ rot([0, 1, 0], yaw + 180)   # world -> camera (came
 
 fov = 28.0
 f = (H2 / 2) / np.tan(np.radians(fov / 2))
-img = np.ones((H2, W2, 3)) * np.array([0.955, 0.955, 0.95])
+# Colors are flat per face. Quantize once, just as the final conversion did.
+img = np.empty((H2, W2, 3), dtype=np.uint8)
+img[:] = (np.array([0.955, 0.955, 0.95]) * 255).astype(np.uint8)
+sample_x = np.arange(W2) + 0.5
+sample_y = np.arange(H2) + 0.5
 zbuf = np.full((H2, W2), np.inf)
 
 key = np.array([-0.45, 0.7, 0.55]); key /= np.linalg.norm(key)
@@ -46,6 +50,7 @@ for m, rgb in parts:
     half = key + view; half /= np.linalg.norm(half, axis=1)[:, None]
     spec = np.clip((n * half).sum(1), 0, 1) ** 40 * 0.25
     shade = np.clip(lam[:, None] * rgb[None, :] + spec[:, None], 0, 1)
+    shade = (shade * 255).astype(np.uint8)
     # project
     px = f * tri[:, :, 0] / tri[:, :, 2] + W2 / 2
     py = -f * tri[:, :, 1] / tri[:, :, 2] + H2 / 2
@@ -55,22 +60,27 @@ for m, rgb in parts:
         x0, x1 = int(max(np.floor(xs.min()), 0)), int(min(np.ceil(xs.max()), W2 - 1))
         y0, y1 = int(max(np.floor(ys.min()), 0)), int(min(np.ceil(ys.max()), H2 - 1))
         if x1 < x0 or y1 < y0: continue
-        gx, gy = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
         (ax, ay), (bx, by), (cx, cy) = (xs[0], ys[0]), (xs[1], ys[1]), (xs[2], ys[2])
         det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
         if abs(det) < 1e-9: continue
-        l1 = ((bx - gx) * (cy - gy) - (cx - gx) * (by - gy)) / det
-        l2 = ((cx - gx) * (ay - gy) - (ax - gx) * (cy - gy)) / det
-        l3 = 1 - l1 - l2
-        inside = (l1 >= 0) & (l2 >= 0) & (l3 >= 0)
-        if not inside.any(): continue
-        z = l1 * zs[0] + l2 * zs[1] + l3 * zs[2]
-        sub = zbuf[y0:y1 + 1, x0:x1 + 1]
-        upd = inside & (z < sub)
-        sub[upd] = z[upd]
-        img[y0:y1 + 1, x0:x1 + 1][upd] = shade[i]
+        # Broadcast pixel centers instead of building a full meshgrid per
+        # triangle. Keep large faces to roughly 64K samples per working array.
+        gx = sample_x[None, x0:x1 + 1]
+        rows = max(1, 65536 // (x1 - x0 + 1))
+        for top in range(y0, y1 + 1, rows):
+            bottom = min(top + rows, y1 + 1)
+            gy = sample_y[top:bottom, None]
+            l1 = ((bx - gx) * (cy - gy) - (cx - gx) * (by - gy)) / det
+            l2 = ((cx - gx) * (ay - gy) - (ax - gx) * (cy - gy)) / det
+            l3 = 1 - l1 - l2
+            inside = (l1 >= 0) & (l2 >= 0) & (l3 >= 0)
+            if not inside.any(): continue
+            z = l1 * zs[0] + l2 * zs[1] + l3 * zs[2]
+            sub = zbuf[top:bottom, x0:x1 + 1]
+            upd = inside & (z < sub)
+            sub[upd] = z[upd]
+            img[top:bottom, x0:x1 + 1][upd] = shade[i]
 
-# soft contact shadow look: darken background slightly under geometry
-im = Image.fromarray((img * 255).astype(np.uint8)).resize((W, H), Image.LANCZOS)
+im = Image.fromarray(img).resize((W, H), Image.LANCZOS)
 im.save(out)
 print('saved', out)
